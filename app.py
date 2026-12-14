@@ -3,6 +3,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
 import io
+import hashlib
 
 from sklearn.preprocessing import StandardScaler, LabelEncoder
 from sklearn.model_selection import train_test_split, GridSearchCV, StratifiedKFold
@@ -14,7 +15,14 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.neighbors import KNeighborsClassifier
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    classification_report,
+    confusion_matrix
+)
 
 # Cache expensive dataset parsing and summary calculations across Streamlit reruns.
 @st.cache_data(show_spinner=False)
@@ -42,14 +50,6 @@ st.set_page_config(
 # ==================================================
 # THEME MODE
 # ==================================================
-
-theme_mode = st.sidebar.radio(
-    "🎨 Appearance",
-    ["☀️ Light Mode", "🌙 Dark Mode"],
-    index=0,
-    key="ml_autopilot_theme"
-)
-dark_mode = theme_mode == "🌙 Dark Mode"
 
 # ==================================================
 # CUSTOM CSS
@@ -182,10 +182,31 @@ button[kind="secondary"] * {
 }
 </style>
 """, unsafe_allow_html=True)
+# ==================================================
+# DARK MODE TOGGLE - TOP RIGHT
+# ==================================================
+
+col1, col2 = st.columns([8, 2])
+
+with col2:
+    dark_mode = st.toggle(
+        "🌙 Dark Mode",
+        value=False,
+        key="dark_mode_toggle"
+    )
 
 if dark_mode:
     st.markdown("""
     <style>
+    /* Dark mode header background */
+    [data-testid="stHeader"] {
+        background: #0f172a !important;
+    }
+
+    /* Dark mode main toolbar */
+    [data-testid="stToolbar"] {
+        background: #0f172a !important;
+    }
     .stApp {background:linear-gradient(135deg,#0f172a,#111827,#1e1b4b) !important;color:#e5e7eb !important;}
     [data-testid="stMain"] *, .main * {color:#e5e7eb;}
     h1,h2,h3,h4 {color:#c4b5fd !important;}
@@ -297,8 +318,26 @@ if uploaded_file is not None:
     try:
 
         df = load_csv_cached(uploaded_file.getvalue())
+        dataset_signature = hashlib.sha256(uploaded_file.getvalue()).hexdigest()
+        
+        if st.session_state.get("ml_dataset_signature") != dataset_signature:
+            state_keys = [
+                "ml_X_train", "ml_X_test", "ml_y_train", "ml_y_test",
+                "ml_target_column", "ml_split_ready",
+                "ml_trained_model", "ml_model_name", "ml_model_accuracy",
+                "ml_model_predictions",
+                "ml_optimized_model", "ml_optimized_model_name",
+                "ml_optimized_accuracy", "ml_optimized_predictions",
+                "ml_optimization_best_params", "ml_optimization_cv_score"
+            ]
 
-        st.success("✅ Dataset uploaded successfully!")
+            for key in state_keys:
+                st.session_state.pop(key, None)
+
+            st.session_state["ml_dataset_signature"] = dataset_signature
+
+
+ 
 
         st.markdown("### 📋 Data Overview")
 
@@ -404,11 +443,13 @@ if uploaded_file is not None:
                         cleaned_df[column] = cleaned_df[column].fillna(
                             mode_values.iloc[0]
                         )
+        if cleaned_df.empty:
+            raise ValueError(
+                "No rows remain after cleaning. Please change "
+                "the missing-value handling options."
+            )
 
-        suggested_columns = [
-            column for column in ["RowNumber", "CustomerId", "Surname"]
-            if column in cleaned_df.columns
-        ]
+        suggested_columns = []
 
         columns_to_remove = st.multiselect(
             "Select unwanted columns to remove",
@@ -417,7 +458,35 @@ if uploaded_file is not None:
         )
 
         if columns_to_remove:
-            cleaned_df = cleaned_df.drop(columns=columns_to_remove)
+            if len(columns_to_remove) >= len(cleaned_df.columns):
+                st.warning("You must keep at least one column in the dataset.")
+            else:
+                cleaned_df = cleaned_df.drop(columns=columns_to_remove)
+            
+        cleaned_signature = hashlib.sha256(
+            pd.util.hash_pandas_object(
+                cleaned_df.astype(str),
+                index=True
+            ).values.tobytes()
+            + str(list(cleaned_df.columns)).encode()
+        ).hexdigest()
+
+        if st.session_state.get("ml_cleaned_signature") != cleaned_signature:
+
+            state_keys = [
+                "ml_X_train", "ml_X_test", "ml_y_train", "ml_y_test",
+                "ml_target_column", "ml_split_ready",
+                "ml_trained_model", "ml_model_name", "ml_model_accuracy",
+                "ml_model_predictions",
+                "ml_optimized_model", "ml_optimized_model_name",
+                "ml_optimized_accuracy", "ml_optimized_predictions",
+                "ml_optimization_best_params", "ml_optimization_cv_score"
+            ]
+
+            for key in state_keys:
+                st.session_state.pop(key, None)
+
+            st.session_state["ml_cleaned_signature"] = cleaned_signature
 
         clean_col1, clean_col2, clean_col3 = st.columns(3)
 
@@ -435,7 +504,7 @@ if uploaded_file is not None:
         st.download_button(
             "📥 Download Cleaned Dataset",
             cleaned_df.to_csv(index=False).encode("utf-8"),
-            "cleaned_churn_dataset.csv",
+            "cleaned_online_shoppers_dataset.csv",
             "text/csv"
         )
 
@@ -447,75 +516,74 @@ if uploaded_file is not None:
         st.markdown("<div id='eda'></div>", unsafe_allow_html=True)
         st.header("📊 Exploratory Data Analysis")
 
-        if "Exited" in cleaned_df.columns:
+        # Purchase Intention Distribution
+        if "Revenue" in cleaned_df.columns:
 
-            st.subheader("🎯 Customer Churn Distribution")
+            st.subheader("🛒 Purchase Intention Distribution")
 
-            churn_counts = cleaned_df["Exited"].value_counts().sort_index()
+            revenue_counts = cleaned_df["Revenue"].astype(str).value_counts()
 
-            churn_chart = pd.DataFrame({
-                "Customer Status": [
-                    "Stayed" if value == 0 else "Exited"
-                    for value in churn_counts.index
-                ],
-                "Count": churn_counts.values
-            })
+            st.bar_chart(revenue_counts)
 
-            st.bar_chart(churn_chart.set_index("Customer Status"))
-
-        if "Age" in cleaned_df.columns:
-
-            st.subheader("👥 Customer Age Distribution")
-
-            fig, ax = plt.subplots(figsize=(10, 4))
-
-            sns.histplot(
-                cleaned_df["Age"].dropna(),
-                bins=30,
-                kde=True,
-                color="#6366f1",
-                ax=ax
+            st.caption(
+                "Shows the number of visitors who completed a purchase "
+                "and those who did not."
             )
 
-            st.pyplot(fig)
-            plt.close(fig)
+        # Visitor Type Distribution
+        if "VisitorType" in cleaned_df.columns:
 
-        if "CreditScore" in cleaned_df.columns:
+            st.subheader("👥 Visitor Type Distribution")
 
-            st.subheader("💳 Credit Score Distribution")
+            visitor_counts = cleaned_df["VisitorType"].value_counts()
 
-            fig, ax = plt.subplots(figsize=(10, 4))
+            st.bar_chart(visitor_counts)
 
-            sns.histplot(
-                cleaned_df["CreditScore"].dropna(),
-                bins=30,
-                kde=True,
-                color="#0ea5e9",
-                ax=ax
+        # Purchase Behavior by Month
+        if "Month" in cleaned_df.columns and "Revenue" in cleaned_df.columns:
+
+            st.subheader("📅 Purchase Behavior by Month")
+
+            month_purchase = pd.crosstab(
+                cleaned_df["Month"],
+                cleaned_df["Revenue"]
             )
 
-            st.pyplot(fig)
-            plt.close(fig)
+            st.bar_chart(month_purchase)
 
-        if "Geography" in cleaned_df.columns and "Exited" in cleaned_df.columns:
+        # Website Page Visits
+        page_columns = [
+            col for col in [
+                "Administrative",
+                "Informational",
+                "ProductRelated"
+            ]
+            if col in cleaned_df.columns
+        ]
 
-            st.subheader("🌍 Customer Churn by Geography")
+        if page_columns:
 
-            geography_churn = pd.crosstab(
-                cleaned_df["Geography"],
-                cleaned_df["Exited"]
-            )
+            st.subheader("🧭 Website Page Visits")
 
-            st.bar_chart(geography_churn)
+            st.bar_chart(cleaned_df[page_columns].mean())
 
-        if "Age" in cleaned_df.columns and "Exited" in cleaned_df.columns:
+        # Time Spent on Website Sections
+        time_columns = [
+            col for col in [
+                "Administrative_Duration",
+                "Informational_Duration",
+                "ProductRelated_Duration"
+            ]
+            if col in cleaned_df.columns
+        ]
 
-            st.subheader("📈 Churn by Age")
+        if time_columns:
 
-            churn_by_age = cleaned_df.groupby("Age")["Exited"].mean() * 100
+            st.subheader("⏱️ Average Time Spent on Website Sections")
 
-            st.line_chart(churn_by_age)
+            st.bar_chart(cleaned_df[time_columns].mean())
 
+        # Numerical Feature Correlation
         st.subheader("🔥 Numerical Feature Correlation")
 
         numeric_df = cleaned_df.select_dtypes(include="number")
@@ -535,27 +603,60 @@ if uploaded_file is not None:
             st.pyplot(fig)
             plt.close(fig)
 
+        else:
+            st.info(
+                "At least two numerical columns are needed "
+                "to display a correlation heatmap."
+            )
+
         # ==================================================
         # DATA PREPROCESSING
-                # ==================================================
+        # ==================================================
 
         st.markdown("---")
         st.markdown("<div id='preprocessing'></div>", unsafe_allow_html=True)
         st.header("⚙️ Data Preprocessing")
 
+        st.info(
+            "The preprocessed dataset below is provided for exploration and download. "
+            "During model training, preprocessing is independently fitted on training "
+            "data to prevent data leakage."
+        )
+
         st.write(
             "Convert categorical data into numerical format "
             "and scale numerical features for machine learning."
+        )
+        
+        
+
+        default_target = (
+            "Revenue"
+            if "Revenue" in cleaned_df.columns
+            else cleaned_df.columns[0]
         )
 
         target_column = st.selectbox(
             "Select Target Column",
             cleaned_df.columns,
-            index=(
-                list(cleaned_df.columns).index("Exited")
-                if "Exited" in cleaned_df.columns else 0
-            )
+            index=list(cleaned_df.columns).index(default_target)
         )
+
+        if st.session_state.get("ml_selected_target") != target_column:
+            state_keys = [
+                "ml_X_train", "ml_X_test", "ml_y_train", "ml_y_test",
+                "ml_target_column", "ml_split_ready",
+                "ml_trained_model", "ml_model_name", "ml_model_accuracy",
+                "ml_model_predictions",
+                "ml_optimized_model", "ml_optimized_model_name",
+                "ml_optimized_accuracy", "ml_optimized_predictions",
+                "ml_optimization_best_params", "ml_optimization_cv_score"
+            ]
+
+            for key in state_keys:
+                st.session_state.pop(key, None)
+
+            st.session_state["ml_selected_target"] = target_column
 
         preprocessing_df = cleaned_df.copy()
 
@@ -646,7 +747,7 @@ if uploaded_file is not None:
         st.download_button(
             "📥 Download Preprocessed Dataset",
             preprocessed_df.to_csv(index=False).encode("utf-8"),
-            "preprocessed_churn_dataset.csv",
+            "preprocessed_online_shoppers_dataset.csv",
             "text/csv"
         )
 
@@ -691,13 +792,71 @@ if uploaded_file is not None:
             "Use stratified splitting (recommended for classification)",
             value=True
         )
+        
+        current_split_settings = (
+            test_percentage,
+            int(split_random_state),
+            use_stratify,
+            target_column,
+            st.session_state.get("ml_cleaned_signature")
+        )
+
+        if st.session_state.get("ml_previous_split_settings") != current_split_settings:
+
+            st.session_state["ml_split_ready"] = False
+
+            state_keys = [
+                "ml_X_train", "ml_X_test",
+                "ml_y_train", "ml_y_test",
+                "ml_trained_model", "ml_model_name",
+                "ml_model_accuracy", "ml_model_predictions",
+                "ml_optimized_model", "ml_optimized_model_name",
+                "ml_optimized_accuracy", "ml_optimized_predictions",
+                "ml_optimization_best_params", "ml_optimization_cv_score"
+            ]
+
+            for key in state_keys:
+                st.session_state.pop(key, None)
+
+            st.session_state["ml_previous_split_settings"] = current_split_settings
 
         if st.button("🚀 Perform Train-Test Split"):
+
+            # Clear previous split and model results before a new attempt.
+            st.session_state["ml_split_ready"] = False
+
+            state_keys = [
+                "ml_X_train", "ml_X_test",
+                "ml_y_train", "ml_y_test",
+                "ml_trained_model", "ml_model_name",
+                "ml_model_accuracy", "ml_model_predictions",
+                "ml_optimized_model", "ml_optimized_model_name",
+                "ml_optimized_accuracy", "ml_optimized_predictions",
+                "ml_optimization_best_params", "ml_optimization_cv_score"
+            ]
+
+            for key in state_keys:
+                st.session_state.pop(key, None)
 
             try:
                 # Use the selected target from the preprocessing section.
                 X_split = cleaned_df.drop(columns=[target_column])
                 y_split = cleaned_df[target_column]
+                if X_split.shape[1] == 0:
+                    raise ValueError(
+                        "The dataset must contain at least one input feature "
+                        "besides the selected target column."
+                    )
+                if y_split.isnull().any():
+                    raise ValueError(
+                        f"Target column '{target_column}' contains missing values. "
+                        "Please drop or fill those rows before splitting."
+                    )
+
+                if y_split.nunique() < 2:
+                    raise ValueError(
+                        "The selected target column must contain at least two classes."
+                    )
 
                 stratify_data = None
 
@@ -712,7 +871,11 @@ if uploaded_file is not None:
                             "Stratified split skipped because one target class "
                             "has fewer than two records."
                         )
-
+                # Validate test percentage
+                if not 0 < test_percentage < 100:
+                    raise ValueError(
+                        "Test percentage must be between 1 and 99."
+                    )
                 X_train, X_test, y_train, y_test = train_test_split(
                     X_split,
                     y_split,
@@ -807,7 +970,7 @@ if uploaded_file is not None:
                 with download_col3:
                     st.download_button(
                         "Download y_train",
-                                                y_train.to_csv(index=False).encode("utf-8"),
+                        y_train.to_csv(index=False).encode("utf-8"),
                         "y_train.csv",
                         "text/csv"
                     )
@@ -851,6 +1014,27 @@ if uploaded_file is not None:
                 "K-Nearest Neighbors (KNN)"
             ]
         )
+        
+        
+        if st.session_state.get("ml_previous_model_choice") != model_choice:
+
+            state_keys = [
+                "ml_trained_model",
+                "ml_model_name",
+                "ml_model_accuracy",
+                "ml_model_predictions",
+                "ml_optimized_model",
+                "ml_optimized_model_name",
+                "ml_optimized_accuracy",
+                "ml_optimized_predictions",
+                "ml_optimization_best_params",
+                "ml_optimization_cv_score"
+            ]
+
+            for key in state_keys:
+                st.session_state.pop(key, None)
+
+            st.session_state["ml_previous_model_choice"] = model_choice
 
         if st.button("🎯 Train Selected Model", key="train_selected_model"):
 
@@ -893,6 +1077,12 @@ if uploaded_file is not None:
                             "categorical", categorical_pipeline, categorical_features
                         ))
 
+                    
+                    if not transformers:
+                        raise ValueError(
+                            "No supported input features found. "
+                            "Please keep at least one numerical or categorical feature."
+                        )
                     preprocessor = ColumnTransformer(
                         transformers=transformers,
                         remainder="drop"
@@ -998,9 +1188,9 @@ if uploaded_file is not None:
         )
 
         st.info(
-            "Train a model in Model Selection first. Optimization uses only "
-            "training data during cross-validation and evaluates the final "
-            "best model separately on the test data."
+            "Complete Train-Test Split first. Optimization uses only training "
+            "data during cross-validation and evaluates the final best model "
+            "separately on the test data."
         )
 
         if st.button("⚙️ Optimize Selected Model", key="optimize_selected_model"):
@@ -1046,9 +1236,7 @@ if uploaded_file is not None:
                     )
 
                     # Use the algorithm selected in Model Selection.
-                    selected_model_name = st.session_state.get(
-                        "ml_model_name", model_choice
-                    )
+                    selected_model_name = model_choice
 
                     if selected_model_name == "Logistic Regression":
                         classifier_opt = LogisticRegression(max_iter=1000)
@@ -1071,13 +1259,25 @@ if uploaded_file is not None:
                         }
                     else:
                         classifier_opt = KNeighborsClassifier()
+
+                        available_neighbors = [
+                            n for n in [3, 5, 7]
+                            if n <= len(X_train_opt)
+                        ]
+
+                        if not available_neighbors:
+                            raise ValueError(
+                                "Not enough training rows to optimize KNN. "
+                                "Please use a larger dataset."
+                            )
+
                         param_grid_opt = {
-                            "classifier__n_neighbors": [3, 5, 7],
+                            "classifier__n_neighbors": available_neighbors,
                             "classifier__weights": ["uniform", "distance"]
                         }
 
                     optimization_pipeline = Pipeline(steps=[
-                                                ("preprocessing", preprocessor_opt),
+                        ("preprocessing", preprocessor_opt),
                         ("classifier", classifier_opt)
                     ])
 
@@ -1231,7 +1431,7 @@ if uploaded_file is not None:
 
             y_true = st.session_state["ml_y_test"].reset_index(drop=True)
             y_pred = pd.Series(final_predictions).reset_index(drop=True)
-            from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, classification_report, confusion_matrix
+            
 
             precision_val = precision_score(y_true, y_pred, average="weighted", zero_division=0)
             recall_val = recall_score(y_true, y_pred, average="weighted", zero_division=0)
